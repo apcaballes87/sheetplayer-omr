@@ -12,13 +12,56 @@ import time
 import traceback
 from importlib.metadata import version
 
-import onnxruntime as ort
-import runpod
+
+def cpu_limit() -> int:
+    """The number of CPUs this container may use. os.cpu_count() gives the whole host, which is too many."""
+    try:
+        quota, period = open("/sys/fs/cgroup/cpu.max").read().split()
+        if quota != "max":
+            return max(1, round(int(quota) / int(period)))
+    except Exception:
+        pass
+    try:
+        quota = int(open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read())
+        period = int(open("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read())
+        if quota > 0:
+            return max(1, round(quota / period))
+    except Exception:
+        pass
+    return max(1, len(os.sched_getaffinity(0)))
+
+
+THREADS = int(os.environ.get("SP_THREADS") or cpu_limit())
+for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(var, str(THREADS))
+
+import onnxruntime as ort  # noqa: E402
+
+_Session = ort.InferenceSession
+
+
+class _LimitedSession(_Session):
+    """Every model runs with THREADS threads. Too many threads on a small container make homr much slower."""
+
+    def __init__(self, path_or_bytes, sess_options=None, *args, **kwargs):
+        if sess_options is None:
+            sess_options = ort.SessionOptions()
+        sess_options.intra_op_num_threads = THREADS
+        sess_options.inter_op_num_threads = 1
+        super().__init__(path_or_bytes, sess_options, *args, **kwargs)
+
+
+ort.InferenceSession = _LimitedSession
+
+import cv2  # noqa: E402
+import runpod  # noqa: E402
 from homr.main import ProcessingConfig, download_weights, process_image
 from homr.music_xml_generator import XmlGeneratorArguments
 from homr.title_detection import download_ocr_weights
 
 ort.set_default_logger_severity(3)
+cv2.setNumThreads(THREADS)
+print(f"Sheet Player reader: {THREADS} threads (host has {os.cpu_count()} CPUs)", flush=True)
 download_weights(False, False, False)  # no work when the image already has the models
 download_ocr_weights()
 HOMR_VERSION = version("homr")
