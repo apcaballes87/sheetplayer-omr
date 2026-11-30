@@ -1,7 +1,9 @@
 """Sheet Player music reader: a RunPod serverless worker around homr (open-source OMR, AGPL-3.0).
 
-Input:  {"image": "<base64 JPEG or PNG>", "title": true}   or   {"warm": true} (starts the worker, does nothing)
-Output: {"musicxml": "<MusicXML text>", "staffs": [[cls, cx, cy, w, h], ...], "tempo": 98 | null, "ms": 1234, "homr": "0.7.1"}
+Input:  {"image": "<base64 JPEG or PNG>", "title": true, "lyrics": true}   or   {"warm": true} (starts the worker, does nothing)
+Output: {"musicxml": "<MusicXML text>", "staffs": [[cls, cx, cy, w, h], ...], "tempo": 98 | null,
+         "lyrics": [{"sys": 0, "staff": 1, "words": [["God", 0.99, x0, y0, x1, y1], ...]}, ...], "ms": 1234, "homr": "0.7.1"}
+lyrics: the words the OCR read between the staves (sys = line of music, staff = the staff above the words), positions 0..1.
 staffs: one entry per detected staff, normalized 0..1 to the picture (cls 1 = part of a grand staff).
 """
 import base64
@@ -180,6 +182,174 @@ def parse_staffs(debug, staffs, image, config, selected_staff=-1, page_to_input_
 homr_main.parse_staffs = parse_staffs
 
 
+# --- Lyrics: read the words between the staves (hymns: between the treble and the bass staff).
+# Each band is straightened along the staff lines, all bands go in one tall picture, and one OCR call reads them.
+# This runs in its own thread at the same time as the staff reading. An error here never stops a scan.
+LYRIC_THREADS = 2
+_local.threads = LYRIC_THREADS
+from rapidocr import RapidOCR  # noqa: E402
+
+LYRIC_OCR = RapidOCR(params={"Det.limit_side_len": 1280, "Det.limit_type": "max", "Global.use_cls": False})
+del _local.threads
+_lyric_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lyrics")
+LYRICS: dict = {"want": False, "job": None}
+
+
+def _lyric_bands(img, multi_staffs) -> list[dict]:
+    """The areas where lyrics can be: between the two staves of a grand staff, and below a single staff."""
+    flat = []  # (system, staff number in the system, staff, lines)
+    for si, ms in enumerate(multi_staffs):
+        n = 0
+        for st in ms.staffs:
+            lines = len(st.grid[0].y) if st.grid else 0
+            flat.append((si, n + 1, st, lines))
+            n += 2 if lines == 10 else 1
+    bands = []
+    for k, (si, staff_no, st, lines) in enumerate(flat):
+        u = float(st.average_unit_size)
+        if lines not in (5, 10) or u <= 0:
+            continue
+        pts = sorted(st.grid, key=lambda p: p.x)
+        xs = np.array([p.x for p in pts], np.float32)
+        if lines == 10:
+            top = np.array([p.y[4] for p in pts], np.float32) + 0.6 * u
+            height = float(np.min(np.array([p.y[5] for p in pts], np.float32) - 0.6 * u - top))
+        else:
+            top = np.array([p.y[4] for p in pts], np.float32) + 0.8 * u
+            nxt = flat[k + 1][2] if k + 1 < len(flat) else None
+            limit = float(min(p.y[0] for p in nxt.grid)) - 0.6 * u if nxt is not None else img.shape[0] - 1
+            height = min(10 * u, limit - float(np.max(top)))
+        if height < 0.8 * u:
+            continue
+        bands.append({"sys": si, "staff": staff_no, "xs": xs, "top": top, "h": height, "u": u})
+    return bands
+
+
+def _find_dash(gray_strip, thr, a, b) -> list | None:
+    """A hyphen in the gap between two words (the OCR often does not see a dash alone). Strip pixel boxes [x0, y0, x1, y1]."""
+    top, bot = min(a[1], b[1]), max(a[3], b[3])
+    h = bot - top
+    x0, x1 = int(a[2]) + 2, int(b[0]) - 2
+    if h <= 4 or x1 - x0 < 3:
+        return None
+    crop = gray_strip[int(top):int(bot) + 1, x0:x1]
+    if crop.size == 0:
+        return None
+    n, _, stats, _ = cv2.connectedComponentsWithStats((crop < thr).astype(np.uint8), connectivity=8)
+    best = None
+    for i in range(1, n):
+        cx, cy, cw, ch, area = stats[i]
+        mid = cy + ch / 2
+        centered = abs(cx + cw / 2 - (x1 - x0) / 2) <= 0.3 * (x1 - x0)  # a hyphen sits in the middle of the gap; a long dash after a word does not
+        if 0.12 * h <= cw <= 0.9 * h and ch <= max(2, 0.2 * h) and cw >= 1.8 * ch and 0.3 * h <= mid <= 0.8 * h and area >= 0.5 * cw * ch and centered:
+            if best is None or abs(mid - 0.6 * h) < abs(best[1] - 0.6 * h):
+                best = (cx, mid, cw, ch)
+    if best is None:
+        return None
+    cx, mid, cw, ch = best
+    return [x0 + cx, top + mid - ch / 2, x0 + cx + cw, top + mid + ch / 2]
+
+
+def read_lyrics(img, multi_staffs, to_input) -> list[dict]:
+    t0 = time.time()
+    bands = _lyric_bands(img, multi_staffs)
+    if not bands:
+        return []
+    strips = []
+    for b in bands:
+        s = float(min(1.0, max(0.4, 18.0 / b["u"])))  # about 18 pixels for each staff space is enough for the OCR
+        x0 = max(0.0, float(b["xs"].min() - 2 * b["u"]))
+        x1 = min(img.shape[1] - 1.0, float(b["xs"].max() + b["u"]))
+        cols = np.arange(x0, x1, 1.0, dtype=np.float32)
+        rows = np.arange(0, b["h"], 1.0, dtype=np.float32)
+        tops = np.interp(cols, b["xs"], b["top"]).astype(np.float32)
+        map_x = np.repeat(cols[None, :], len(rows), axis=0)
+        map_y = tops[None, :] + rows[:, None]
+        full = cv2.remap(img, map_x, map_y, cv2.INTER_LINEAR, borderValue=(255, 255, 255))
+        strip = cv2.resize(full, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else full
+        strips.append((b, strip, s, x0))
+    width = max(st.shape[1] for _, st, _, _ in strips)
+    gap = 24
+    parts, offsets, y = [], [], 0
+    for b, st, s, x0 in strips:
+        parts.append(np.pad(st, ((0, gap), (0, width - st.shape[1])) + (((0, 0),) if st.ndim == 3 else ()), constant_values=255))
+        offsets.append(y)
+        y += st.shape[0] + gap
+    tall = np.vstack(parts)
+    res = LYRIC_OCR(tall, return_word_box=True)
+    found = [[] for _ in strips]  # per band: [text, score, x0, y0, x1, y1] in strip pixels
+    for line in getattr(res, "word_results", None) or []:
+        for word in line:
+            text, score, box = str(word[0]).strip(), float(word[1]), np.array(word[2], np.float32).reshape(-1, 2)
+            if not text or score < 0.5:
+                continue
+            cy = float(box[:, 1].mean())
+            k = max(i for i, off in enumerate(offsets) if off <= cy)
+            if cy - offsets[k] > strips[k][1].shape[0]:
+                continue
+            off = offsets[k]
+            found[k].append([text, round(score, 2), float(box[:, 0].min()), float(box[:, 1].min()) - off, float(box[:, 0].max()), float(box[:, 1].max()) - off])
+    out = []
+    dashes = 0
+    for k, (b, st, s, x0) in enumerate(strips):
+        words = found[k]
+        if not words:
+            continue
+        gray = cv2.cvtColor(st, cv2.COLOR_BGR2GRAY) if st.ndim == 3 else st
+        thr, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        # lines of words, then a dash in each wide gap between two syllables
+        hs = sorted(w[5] - w[3] for w in words if len(w[0]) > 1) or [10.0]
+        lh = hs[len(hs) // 2]
+        lines = []
+        for w in sorted(words, key=lambda w: (w[3] + w[5]) / 2):
+            c = (w[3] + w[5]) / 2
+            if lines and abs(c - lines[-1][0]) < 0.55 * lh:
+                lines[-1][1].append(w)
+            else:
+                lines.append([c, [w]])
+        for _, ln in lines:
+            ln.sort(key=lambda w: w[2])
+            for a, c in zip(ln, ln[1:]):
+                if a[0].endswith("-") or c[0].startswith("-") or a[0] in "-\u2013" or c[0] in "-\u2013" or c[2] - a[4] < 0.4 * lh:
+                    continue
+                d = _find_dash(gray, thr, a[2:], c[2:])
+                if d is not None:
+                    words.append(["-", 0.9, *d])
+                    dashes += 1
+
+        def to_page(px, py):
+            ox = x0 + px / s
+            oy = float(np.interp(ox, b["xs"], b["top"])) + py / s
+            ix, iy = to_input((ox, oy))
+            return float(ix), float(iy)
+
+        page_words = []
+        for text, score, ax, ay, bx, by in words:
+            p0, p1 = to_page(ax, ay), to_page(bx, by)
+            page_words.append([text, score, p0[0], p0[1], p1[0], p1[1]])
+        out.append({"sys": b["sys"], "staff": b["staff"], "words": page_words})
+    print(f"Lyrics: {sum(len(o['words']) for o in out)} words ({dashes} dashes found) in {len(out)} bands, {time.time() - t0:.1f} s", flush=True)
+    return out
+
+
+_parse_staffs_notes = parse_staffs
+
+
+def parse_staffs_with_lyrics(debug, staffs, image, config, selected_staff=-1, page_to_input_image=staff_parsing.identity):
+    if LYRICS["want"]:
+        LYRICS["job"] = _lyric_pool.submit(read_lyrics, debug.original_image, staffs, page_to_input_image)
+    return _parse_staffs_notes(debug, staffs, image, config, selected_staff, page_to_input_image)
+
+
+homr_main.parse_staffs = parse_staffs_with_lyrics
+
+
+def _warm_lyrics() -> None:
+    blank = np.full((60, 400, 3), 255, np.uint8)
+    cv2.putText(blank, "Amen", (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 0), 2)
+    LYRIC_OCR(blank, return_word_box=True)
+
+
 # --- Speed 3: load every model now, while the worker starts, and not during the first scan.
 def _load_models() -> None:
     t = time.time()
@@ -194,6 +364,7 @@ def _load_models() -> None:
 
     for job in [_pool.submit(load_one) for _ in range(READERS)]:
         job.result()
+    _lyric_pool.submit(_warm_lyrics).result()
     print(f"Models loaded in {time.time() - t:.1f} s", flush=True)
 
 
@@ -237,7 +408,23 @@ HOMR_VERSION = version("homr")
 MAX_BYTES = 15 * 1024 * 1024
 
 
-def read_page(data: bytes, title: bool) -> dict:
+def collect_lyrics(path: str) -> list[dict]:
+    """The lyric words of the last page, with positions as parts (0..1) of the picture size."""
+    job = LYRICS.get("job")
+    if job is None:
+        return []
+    try:
+        bands = job.result(timeout=30)
+        h, w = cv2.imread(path, cv2.IMREAD_GRAYSCALE).shape[:2]
+        for b in bands:
+            b["words"] = [[t, sc, round(ax / w, 4), round(ay / h, 4), round(bx / w, 4), round(by / h, 4)] for t, sc, ax, ay, bx, by in b["words"]]
+        return bands
+    except Exception:
+        traceback.print_exc()
+        return []
+
+
+def read_page(data: bytes, title: bool, lyrics: bool = True) -> dict:
     work = tempfile.mkdtemp(prefix="sp-")
     try:
         ext = ".png" if data[:8] == b"\x89PNG\r\n\x1a\n" else ".jpg"
@@ -245,6 +432,7 @@ def read_page(data: bytes, title: bool) -> dict:
         with open(path, "wb") as f:
             f.write(data)
         OCR_TEXT.clear()
+        LYRICS["want"], LYRICS["job"] = lyrics, None
         config = ProcessingConfig(False, False, True, False, -1, False, False, False, title)
         xml_path = process_image(path, config, XmlGeneratorArguments(False, None, None))
         with open(xml_path, encoding="utf-8") as f:
@@ -257,7 +445,7 @@ def read_page(data: bytes, title: bool) -> dict:
                     p = line.split()
                     if len(p) == 5:
                         staffs.append([int(p[0])] + [round(float(v), 5) for v in p[1:]])
-        return {"musicxml": musicxml, "staffs": staffs, "tempo": find_tempo(OCR_TEXT), "text": OCR_TEXT[:20]}
+        return {"musicxml": musicxml, "staffs": staffs, "tempo": find_tempo(OCR_TEXT), "text": OCR_TEXT[:20], "lyrics": collect_lyrics(path)}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -279,7 +467,7 @@ def handler(job):
     if len(data) > MAX_BYTES:
         return {"error": "The picture is too big (more than 15 MB)."}
     try:
-        out = read_page(data, bool(inp.get("title", True)))
+        out = read_page(data, bool(inp.get("title", True)), bool(inp.get("lyrics", True)))
     except Exception as e:  # homr raises when it finds no staffs
         traceback.print_exc()
         return {"error": "No music was found in this picture. " + str(e)[:300]}
