@@ -1,11 +1,12 @@
 """Sheet Player music reader: a RunPod serverless worker around homr (open-source OMR, AGPL-3.0).
 
-Input:  {"image": "<base64 JPEG or PNG>", "title": true}
-Output: {"musicxml": "<MusicXML text>", "staffs": [[cls, cx, cy, w, h], ...], "ms": 1234, "homr": "0.7.1"}
+Input:  {"image": "<base64 JPEG or PNG>", "title": true}   or   {"warm": true} (starts the worker, does nothing)
+Output: {"musicxml": "<MusicXML text>", "staffs": [[cls, cx, cy, w, h], ...], "tempo": 98 | null, "ms": 1234, "homr": "0.7.1"}
 staffs: one entry per detected staff, normalized 0..1 to the picture (cls 1 = part of a grand staff).
 """
 import base64
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -57,6 +58,7 @@ import cv2  # noqa: E402
 import runpod  # noqa: E402
 from homr.main import ProcessingConfig, download_weights, process_image
 from homr.music_xml_generator import XmlGeneratorArguments
+import homr.title_detection as title_detection
 from homr.title_detection import download_ocr_weights
 
 ort.set_default_logger_severity(3)
@@ -64,6 +66,41 @@ cv2.setNumThreads(THREADS)
 print(f"Sheet Player reader: {THREADS} threads (host has {os.cpu_count()} CPUs)", flush=True)
 download_weights(False, False, False)  # no work when the image already has the models
 download_ocr_weights()
+
+# The text reader (OCR) looks at the area above the first line of music to find the title.
+# We keep what it reads there, because the tempo ("J = 96-100") is printed in the same area.
+OCR_TEXT: list[str] = []
+
+
+class _KeepText:
+    def __init__(self, reader):
+        self.reader = reader
+
+    def __call__(self, *args, **kwargs):
+        res = self.reader(*args, **kwargs)
+        OCR_TEXT.extend(str(t) for t in (getattr(res, "txts", None) or []))
+        return res
+
+
+title_detection._reader = _KeepText(title_detection._reader)
+TEMPO_EQ = re.compile(r"=\s*(\d{2,3})(?:\s*[-\u2013\u2014~]\s*(\d{2,3}))?")
+TEMPO_RANGE = re.compile(r"\b(\d{2,3})\s*[-\u2013\u2014]\s*(\d{2,3})\b")
+
+
+def find_tempo(texts: list[str]) -> int | None:
+    """Quarter notes per minute from a printed tempo like "J = 96-100" (gives 98). None when there is none."""
+    for pattern in (TEMPO_EQ, TEMPO_RANGE):
+        for t in texts:
+            m = pattern.search(t.replace("\u00a0", " "))
+            if not m:
+                continue
+            a = int(m.group(1))
+            b = int(m.group(2)) if m.group(2) else a
+            if 30 <= a <= 240 and 30 <= b <= 240 and abs(b - a) <= 40:
+                return round((a + b) / 2)
+    return None
+
+
 HOMR_VERSION = version("homr")
 MAX_BYTES = 15 * 1024 * 1024
 
@@ -75,6 +112,7 @@ def read_page(data: bytes, title: bool) -> dict:
         path = os.path.join(work, "page" + ext)
         with open(path, "wb") as f:
             f.write(data)
+        OCR_TEXT.clear()
         config = ProcessingConfig(False, False, True, False, -1, False, False, False, title)
         xml_path = process_image(path, config, XmlGeneratorArguments(False, None, None))
         with open(xml_path, encoding="utf-8") as f:
@@ -87,7 +125,7 @@ def read_page(data: bytes, title: bool) -> dict:
                     p = line.split()
                     if len(p) == 5:
                         staffs.append([int(p[0])] + [round(float(v), 5) for v in p[1:]])
-        return {"musicxml": musicxml, "staffs": staffs}
+        return {"musicxml": musicxml, "staffs": staffs, "tempo": find_tempo(OCR_TEXT), "text": OCR_TEXT[:20]}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -95,6 +133,8 @@ def read_page(data: bytes, title: bool) -> dict:
 def handler(job):
     t0 = time.time()
     inp = job.get("input") or {}
+    if inp.get("warm"):
+        return {"warm": True, "threads": THREADS}  # the app starts the worker early, while the user takes the photo
     b64 = inp.get("image")
     if not isinstance(b64, str) or not b64:
         return {"error": "No picture was sent."}
