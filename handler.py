@@ -1,7 +1,7 @@
 """Sheet Player music reader: a RunPod serverless worker around homr (open-source OMR, AGPL-3.0).
 
 Input:  {"image": "<base64 JPEG or PNG>", "title": true, "lyrics": true}   or   {"warm": true} (starts the worker, does nothing)
-Output: {"musicxml": "<MusicXML text>", "staffs": [[cls, cx, cy, w, h], ...], "tempo": 98 | null,
+Output: {"musicxml": "<MusicXML text>", "staffs": [[cls, cx, cy, w, h], ...], "systems": [staves in each system], "tempo": 98 | null,
          "lyrics": [{"sys": 0, "staff": 1, "words": [["God", 0.99, x0, y0, x1, y1], ...]}, ...], "ms": 1234, "homr": "0.7.1"}
 lyrics: the words the OCR read between the staves (sys = line of music, staff = the staff above the words), positions 0..1.
 staffs: one entry per detected staff, normalized 0..1 to the picture (cls 1 = part of a grand staff).
@@ -127,9 +127,15 @@ staff_parsing_tromr.predict_best = _predict_best
 _pool = ThreadPoolExecutor(max_workers=READERS, thread_name_prefix="staff")
 
 
+LAYOUT: dict = {"systems": None}
+
+
 def parse_staffs(debug, staffs, image, config, selected_staff=-1, page_to_input_image=staff_parsing.identity):
     """homr 0.7.1 parse_staffs, with the staffs read in parallel. The result is the same."""
     sp = staff_parsing
+    # How many staves each system has (a grand staff counts as one). When a page mixes systems of different sizes,
+    # homr writes every staff as its own line; the app uses this list to put the staves of one system together again.
+    LAYOUT["systems"] = [len(row.staffs) for row in staffs]
     parts = [tuple(range(len(row.staffs))) for row in staffs]
     if len({len(staff.staffs) for staff in staffs}) > 1:
         assigned = sp._assign_parts(staffs)
@@ -432,6 +438,7 @@ def read_page(data: bytes, title: bool, lyrics: bool = True) -> dict:
         with open(path, "wb") as f:
             f.write(data)
         OCR_TEXT.clear()
+        LAYOUT["systems"] = None
         LYRICS["want"], LYRICS["job"] = lyrics, None
         config = ProcessingConfig(False, False, True, False, -1, False, False, False, title)
         xml_path = process_image(path, config, XmlGeneratorArguments(False, None, None))
@@ -445,7 +452,7 @@ def read_page(data: bytes, title: bool, lyrics: bool = True) -> dict:
                     p = line.split()
                     if len(p) == 5:
                         staffs.append([int(p[0])] + [round(float(v), 5) for v in p[1:]])
-        return {"musicxml": musicxml, "staffs": staffs, "tempo": find_tempo(OCR_TEXT), "text": OCR_TEXT[:20], "lyrics": collect_lyrics(path)}
+        return {"musicxml": musicxml, "staffs": staffs, "systems": LAYOUT["systems"], "tempo": find_tempo(OCR_TEXT), "text": OCR_TEXT[:20], "lyrics": collect_lyrics(path)}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
